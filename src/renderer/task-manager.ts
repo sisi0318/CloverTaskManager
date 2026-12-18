@@ -11,6 +11,8 @@ export class TaskManagerController {
     private dialog: TaskManagerDialog | null = null;
     private navBtn: HTMLButtonElement | null = null;
     private observer: MutationObserver | null = null;
+    private observedScope: "none" | "body" | "sidebar" = "none";
+    private observedNavEl: HTMLElement | null = null;
     private rafId = 0;
     private disposed = false;
 
@@ -32,7 +34,6 @@ export class TaskManagerController {
         });
         this.dialog.ensureStyle();
         window.addEventListener("keydown", this.onKeyDown, true);
-        this.startObserver();
         this.syncSidebarButton();
     }
 
@@ -51,13 +52,87 @@ export class TaskManagerController {
             cancelAnimationFrame(this.rafId);
             this.rafId = 0;
         }
-        this.observer?.disconnect();
-        this.observer = null;
+        this.disconnectObserver();
         window.removeEventListener("keydown", this.onKeyDown, true);
         this.navBtn?.remove();
         this.navBtn = null;
         this.dialog?.dispose();
         this.dialog = null;
+    }
+
+    private disconnectObserver(): void {
+        this.observer?.disconnect();
+        this.observer = null;
+        this.observedScope = "none";
+        this.observedNavEl = null;
+    }
+
+    private ensureObserver(): MutationObserver {
+        if (!this.observer) {
+            this.observer = new MutationObserver(() => {
+                if (this.disposed || this.rafId) {
+                    return;
+                }
+                const shouldMount = Boolean(
+                    this.config?.taskManager.enabled && this.config?.taskManager.sidebarButton,
+                );
+                if (shouldMount && this.navBtn && this.navBtn.isConnected && this.observedNavEl?.isConnected) {
+                    return;
+                }
+                if (!shouldMount && !this.navBtn) {
+                    return;
+                }
+                this.rafId = requestAnimationFrame(() => {
+                    this.rafId = 0;
+                    if (!this.disposed) {
+                        this.syncSidebarButton();
+                    }
+                });
+            });
+        }
+        return this.observer;
+    }
+
+    /** 按钮挂载成功后把监听范围收缩到侧边栏直系祖先（无 subtree），聊天区滚动/收发消息期间回调频率降为 0 */
+    private bindScopedObserver(nav: HTMLElement | null): void {
+        if (this.disposed) {
+            return;
+        }
+        if (nav && nav.isConnected) {
+            if (this.observedScope === "sidebar" && this.observedNavEl === nav) {
+                return;
+            }
+            const obs = this.ensureObserver();
+            obs.disconnect();
+            this.observedScope = "sidebar";
+            this.observedNavEl = nav;
+            const seen = new Set<Node>();
+            let cur: HTMLElement | null = nav;
+            for (let depth = 0; depth < 6 && cur && cur !== document.body; depth += 1) {
+                if (!seen.has(cur)) {
+                    seen.add(cur);
+                    obs.observe(cur, { childList: true });
+                }
+                if (cur.classList.contains("sidebar")) {
+                    if (cur.parentElement && cur.parentElement !== document.body && !seen.has(cur.parentElement)) {
+                        seen.add(cur.parentElement);
+                        obs.observe(cur.parentElement, { childList: true });
+                    }
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+            return;
+        }
+
+        if (this.observedScope === "body" || !document.body) {
+            return;
+        }
+        const obs = this.ensureObserver();
+        obs.disconnect();
+        this.observedScope = "body";
+        this.observedNavEl = null;
+        obs.observe(document.body, { childList: true, subtree: true });
     }
 
     private syncNavActive(open: boolean): void {
@@ -72,33 +147,6 @@ export class TaskManagerController {
         }
     }
 
-    private startObserver(): void {
-        if (this.observer || !document.body) {
-            return;
-        }
-        this.observer = new MutationObserver(() => {
-            if (this.disposed || this.rafId) {
-                return;
-            }
-            const shouldMount = Boolean(
-                this.config?.taskManager.enabled && this.config?.taskManager.sidebarButton,
-            );
-            if (shouldMount && this.navBtn && this.navBtn.isConnected) {
-                return;
-            }
-            if (!shouldMount && !this.navBtn) {
-                return;
-            }
-            this.rafId = requestAnimationFrame(() => {
-                this.rafId = 0;
-                if (!this.disposed) {
-                    this.syncSidebarButton();
-                }
-            });
-        });
-        this.observer.observe(document.body, { childList: true, subtree: true });
-    }
-
     private syncSidebarButton(): void {
         const shouldMount = Boolean(
             this.config?.taskManager.enabled && this.config?.taskManager.sidebarButton,
@@ -106,15 +154,18 @@ export class TaskManagerController {
         if (!shouldMount) {
             this.navBtn?.remove();
             this.navBtn = null;
+            this.disconnectObserver();
             return;
         }
 
         const nav = document.querySelector<HTMLElement>(SIDEBAR_NAV_SELECTOR);
         if (!nav) {
+            this.bindScopedObserver(null);
             return;
         }
 
         if (this.navBtn && this.navBtn.isConnected && nav.contains(this.navBtn)) {
+            this.bindScopedObserver(nav);
             this.syncNavActive(Boolean(this.dialog?.isOpen()));
             return;
         }
@@ -145,6 +196,7 @@ export class TaskManagerController {
 
         nav.append(btn);
         this.navBtn = btn;
+        this.bindScopedObserver(nav);
         this.syncNavActive(Boolean(this.dialog?.isOpen()));
     }
 }

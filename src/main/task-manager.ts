@@ -26,602 +26,74 @@ const DEEP_PROBE_TIMEOUT_MS = 450;
 const DEEP_PROBE_POOL_TTL_MS = 30_000;
 const DEEP_PROBE_HIDDEN_TTL_MS = 6_000;
 const DEEP_PROBE_VISIBLE_TTL_MS = 1_500;
+const DISK_PLUGIN_SCAN_TTL_MS = 15_000;
 
-const DEEP_PROBE_BASIC_SCRIPT = `(() => {
+/** 宿主机逻辑核数与物理内存总量在进程生命周期内恒定，启动时缓存一次避免每 2 秒触发内核枚举 */
+const HOST_CPU_CORES = Math.max(1, os.cpus().length);
+const HOST_TOTAL_MEM_BYTES = os.totalmem();
+
+/** 仅在窗口尚未重新加载注入 preload.js 时使用的轻量回退脚本，首次注入后挂在 window.__ctmFallbackProbe 避免重复编译 */
+const DEEP_PROBE_FALLBACK_INSTALL_SCRIPT = `(() => {
     try {
-        const perf = typeof performance !== "undefined" ? performance : null;
-        const mem = perf && perf.memory ? perf.memory : null;
-        let domCount = 0;
-        let mediaBytes = 0;
-        let imageCount = 0;
-        let videoCount = 0;
-        if (typeof document !== "undefined" && document) {
-            domCount = document.getElementsByTagName("*").length;
-            const imgs = document.images;
-            if (imgs) {
-                for (let i = 0; i < imgs.length; i += 1) {
-                    const img = imgs[i];
-                    if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
-                        imageCount += 1;
-                        mediaBytes += img.naturalWidth * img.naturalHeight * 4;
-                    }
-                }
-            }
-            const canvases = document.getElementsByTagName("canvas");
-            for (let i = 0; i < canvases.length; i += 1) {
-                const c = canvases[i];
-                if (c && c.width > 0 && c.height > 0) {
-                    mediaBytes += c.width * c.height * 4;
-                }
-            }
-            videoCount = document.getElementsByTagName("video").length;
+        if (typeof window !== "undefined" && typeof window.__ctmFallbackProbe === "function") {
+            return window.__ctmFallbackProbe();
         }
-        const preloadApi = typeof window !== "undefined"
-            ? (window.__ctmRendererMem || window.__sitoolsRendererMem || null)
-            : null;
-        const preloadMem = (preloadApi && typeof preloadApi.getMemoryBreakdown === "function")
-            ? preloadApi.getMemoryBreakdown()
-            : null;
-        return {
-            used: mem && typeof mem.usedJSHeapSize === "number" ? mem.usedJSHeapSize : 0,
-            total: mem && typeof mem.totalJSHeapSize === "number" ? mem.totalJSHeapSize : 0,
-            dom: domCount,
-            mediaBytes,
-            imageCount,
-            videoCount,
-            modules: [],
-            preloadMem,
+        const fn = () => {
+            try {
+                const perf = typeof performance !== "undefined" ? performance : null;
+                const mem = perf && perf.memory ? perf.memory : null;
+                let domCount = 0;
+                let mediaBytes = 0;
+                let imageCount = 0;
+                let videoCount = 0;
+                if (typeof document !== "undefined" && document) {
+                    domCount = document.getElementsByTagName("*").length;
+                    const imgs = document.images;
+                    if (imgs) {
+                        for (let i = 0; i < imgs.length; i += 1) {
+                            const img = imgs[i];
+                            if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                                imageCount += 1;
+                                mediaBytes += img.naturalWidth * img.naturalHeight * 4;
+                            }
+                        }
+                    }
+                    const canvases = document.getElementsByTagName("canvas");
+                    for (let i = 0; i < canvases.length; i += 1) {
+                        const c = canvases[i];
+                        if (c && c.width > 0 && c.height > 0) {
+                            mediaBytes += c.width * c.height * 4;
+                        }
+                    }
+                    videoCount = document.getElementsByTagName("video").length;
+                }
+                const preloadApi = typeof window !== "undefined" ? (window.__ctmRendererMem || null) : null;
+                const preloadMem = (preloadApi && typeof preloadApi.getMemoryBreakdown === "function")
+                    ? preloadApi.getMemoryBreakdown()
+                    : null;
+                return {
+                    used: mem && typeof mem.usedJSHeapSize === "number" ? mem.usedJSHeapSize : 0,
+                    total: mem && typeof mem.totalJSHeapSize === "number" ? mem.totalJSHeapSize : 0,
+                    dom: domCount,
+                    mediaBytes,
+                    imageCount,
+                    videoCount,
+                    modules: [],
+                    pluginStyles: [],
+                    preloadMem,
+                };
+            } catch {
+                return null;
+            }
         };
+        if (typeof window !== "undefined") {
+            window.__ctmFallbackProbe = fn;
+        }
+        return fn();
     } catch {
         return null;
     }
 })()`;
-
-const DEEP_PROBE_DETAILED_SCRIPT_BODY = `(knownThirdPartyPlugins) => {
-    try {
-        const perf = typeof performance !== "undefined" ? performance : null;
-        const mem = perf && perf.memory ? perf.memory : null;
-        if (typeof document === "undefined" || !document) {
-            return { used: 0, total: 0, dom: 0, mediaBytes: 0, imageCount: 0, videoCount: 0, modules: [] };
-        }
-        const domCount = document.getElementsByTagName("*").length;
-        const buckets = [];
-        const bucketIndexById = Object.create(null);
-        const rootMap = new Map();
-        const pluginNames = Array.isArray(knownThirdPartyPlugins) ? knownThirdPartyPlugins : [];
-
-        const ensureBucket = (id, label, kind, state, canFocus, canClose, note, pluginName) => {
-            if (bucketIndexById[id] !== undefined) {
-                const existing = buckets[bucketIndexById[id]];
-                if (state === "open") existing.state = "open";
-                else if (state === "minimized" && existing.state !== "open") existing.state = "minimized";
-                if (canFocus) existing.canFocus = true;
-                if (canClose) existing.canClose = true;
-                if (note && !existing.note) existing.note = note;
-                if (pluginName && !existing.pluginName) existing.pluginName = pluginName;
-                return bucketIndexById[id];
-            }
-            const idx = buckets.length;
-            bucketIndexById[id] = idx;
-            buckets.push({
-                id,
-                label,
-                kind,
-                state,
-                pluginName: pluginName || "",
-                mediaBytes: 0,
-                dom: 0,
-                imageCount: 0,
-                videoCount: 0,
-                canvasCount: 0,
-                maxImageBytes: 0,
-                maxImageSize: "",
-                note: note || "",
-                canFocus: Boolean(canFocus),
-                canClose: Boolean(canClose),
-                picBytes: 0,
-                vidCoverBytes: 0,
-                avatarBytes: 0,
-                faceBytes: 0,
-                extraShadowDom: 0,
-                extraShadowImgs: 0,
-                extraShadowMediaBytes: 0,
-            });
-            return idx;
-        };
-
-        const claimRoot = (el, bIdx) => {
-            if (!el || rootMap.has(el)) return false;
-            let p = el.parentElement;
-            while (p) {
-                if (rootMap.get(p) === bIdx) return false;
-                p = p.parentElement;
-            }
-            rootMap.set(el, bIdx);
-            return true;
-        };
-
-        const matchKnownPluginName = (hint) => {
-            if (!hint) return "";
-            const norm = String(hint).toLowerCase().replace(/[^a-z0-9]/g, "");
-            if (!norm) return "";
-            for (let i = 0; i < pluginNames.length; i += 1) {
-                const pn = String(pluginNames[i] || "");
-                const pNorm = pn.toLowerCase().replace(/[^a-z0-9]/g, "");
-                if (pNorm && (norm.includes(pNorm) || pNorm.includes(norm))) {
-                    return pn;
-                }
-            }
-            return "";
-        };
-
-        // 0. CloverTaskManager self UI (dialog & collapsed pill tray)
-        const ctmDialogEls = document.querySelectorAll('[data-ctm-dockable="1"], dialog.ctm-dialog');
-        for (let i = 0; i < ctmDialogEls.length; i += 1) {
-            const el = ctmDialogEls[i];
-            if (rootMap.has(el)) continue;
-            const ds = el.dataset || {};
-            const isDialog = el.tagName === "DIALOG";
-            const isOpen = isDialog ? Boolean(el.open) : (ds.ctmDockOpen === "1" || el.offsetParent !== null);
-            const isMin = ds.ctmMinimized === "1";
-            const rawDom = el.getElementsByTagName("*").length + 1;
-            const hasMediaEls = el.querySelectorAll("img,canvas,video").length > 0;
-            if (!isOpen && !hasMediaEls && rawDom <= 12) continue;
-            const state = isMin ? "minimized" : (isOpen ? "open" : "active");
-            const bIdx = ensureBucket("task-manager", "QQ 任务管理器", "plugin", state, false, false, "", "CloverTaskManager");
-            claimRoot(el, bIdx);
-        }
-        const ctmTrayEls = document.querySelectorAll(".ctm-dock-tray, .ctm-dock-popover");
-        if (ctmTrayEls.length > 0) {
-            const bIdx = ensureBucket("ctm-dock-tray", "悬浮胶囊", "plugin", "active", false, false, "", "CloverTaskManager");
-            for (let i = 0; i < ctmTrayEls.length; i += 1) claimRoot(ctmTrayEls[i], bIdx);
-        }
-
-        const inferSiToolsDockId = (el) => {
-            const ds = el.dataset || {};
-            if (ds.sitoolsDockId) return ds.sitoolsDockId;
-            const cls = typeof el.className === "string" ? el.className : "";
-            if (cls.includes("sitools-qzone-dialog")) return "qzone-recom";
-            if (cls.includes("sitools-gdc-dialog")) return "group-data-center";
-            if (cls.includes("sitools-ubl-dialog")) return "universal-blacklist";
-            if (cls.includes("sitools-synthid-host")) return "synthid";
-            return "";
-        };
-
-        const fallbackSiToolsLabel = {
-            "qzone-recom": "空友爱看",
-            "group-data-center": "群数据中心",
-            "universal-blacklist": "通用黑名单",
-            "synthid": "SynthID 检测",
-            "forward-builder": "构造合并转发",
-            "market-emoji": "表情详情",
-            "message-inspector": "消息原始信息",
-            "special-title": "修改群头衔",
-            "voice-text": "语音转文字",
-        };
-
-        // 1. CloverNTSiTools dockable plugin windows (auto-discovered via data-sitools-dockable)
-        const siDockEls = document.querySelectorAll('[data-sitools-dockable="1"], dialog.sitools-qzone-dialog, dialog.sitools-gdc-dialog, dialog.sitools-ubl-dialog, .sitools-synthid-host');
-        for (let i = 0; i < siDockEls.length; i += 1) {
-            const el = siDockEls[i];
-            if (rootMap.has(el)) continue;
-            const id = inferSiToolsDockId(el);
-            if (!id) continue;
-            const ds = el.dataset || {};
-            const isDialog = el.tagName === "DIALOG";
-            const isOpen = isDialog ? Boolean(el.open) : (ds.sitoolsDockOpen === "1" || el.offsetParent !== null);
-            const isMin = ds.sitoolsMinimized === "1";
-            const rawDom = el.getElementsByTagName("*").length + 1;
-            const hasMediaEls = el.querySelectorAll("img,canvas,video").length > 0;
-            if (!isOpen && !hasMediaEls && rawDom <= 12) continue;
-
-            const rawTitle = (ds.sitoolsDockTitle || "").trim();
-            const label = rawTitle || fallbackSiToolsLabel[id] || id;
-            let note = "";
-            if (id === "qzone-recom") {
-                const feedCnt = el.querySelectorAll(".sitools-qz-card").length;
-                const hasLb = Boolean(el.querySelector(".sitools-qz-lightbox"));
-                const parts = [];
-                if (feedCnt > 0) parts.push(feedCnt + " 动态");
-                if (hasLb) parts.push("灯箱");
-                note = parts.join(" · ");
-            }
-            const state = isMin ? "minimized" : (isOpen ? "open" : "active");
-            const canAct = isOpen;
-            const bIdx = ensureBucket("sitools:" + id, label, "third-party", state, canAct, canAct, note, "CloverNTSiTools");
-            claimRoot(el, bIdx);
-            if (id === "qzone-recom") {
-                const qzMenus = document.querySelectorAll(".sitools-qz-menu");
-                for (let j = 0; j < qzMenus.length; j += 1) claimRoot(qzMenus[j], bIdx);
-            }
-        }
-
-        // 2. Non-dockable CloverNTSiTools overlays & cards (claimed BEFORE native chat-msg-area)
-        const linkCardEls = document.querySelectorAll("[data-sitools-link-cards]");
-        if (linkCardEls.length > 0) {
-            const bIdx = ensureBucket("sitools:link-cards", "链接预览", "third-party", "active", false, false, linkCardEls.length + " 组", "CloverNTSiTools");
-            for (let i = 0; i < linkCardEls.length; i += 1) claimRoot(linkCardEls[i], bIdx);
-        }
-
-        const headerOverlayEls = document.querySelectorAll(".sitools-floating-todo, .sitools-header-clockin-wrap");
-        if (headerOverlayEls.length > 0) {
-            const bIdx = ensureBucket("sitools:group-header", "群顶栏增强", "third-party", "active", false, false, "", "CloverNTSiTools");
-            for (let i = 0; i < headerOverlayEls.length; i += 1) claimRoot(headerOverlayEls[i], bIdx);
-        }
-
-        const siDockTrayEls = document.querySelectorAll(".sitools-dock-tray, .sitools-dock-popover");
-        if (siDockTrayEls.length > 0) {
-            const bIdx = ensureBucket("sitools:dock-tray", "悬浮胶囊", "third-party", "active", false, false, "", "CloverNTSiTools");
-            for (let i = 0; i < siDockTrayEls.length; i += 1) claimRoot(siDockTrayEls[i], bIdx);
-        }
-
-        // 2.5 Third-party CloverNT / LiteLoader plugin auto-detection
-        // (a) clover-link-cards
-        const cloverLinkCards = document.querySelectorAll("[data-clover-link-cards]");
-        if (cloverLinkCards.length > 0) {
-            const bIdx = ensureBucket("tp:clover-link-cards", "clover-link-cards", "third-party", "active", false, false, cloverLinkCards.length + " 组", "clover-link-cards");
-            for (let i = 0; i < cloverLinkCards.length; i += 1) claimRoot(cloverLinkCards[i], bIdx);
-        }
-
-        // (b) CloverUtils injected pendants, markdown, anti-recall, confirm overlays
-        const cuEls = document.querySelectorAll(".cu-avatar-pendant, .cu-md-host, .cu-recalled-bar, .cu-confirm-backdrop, [class*='cloverutils-']");
-        if (cuEls.length > 0) {
-            let cuPendants = 0;
-            let cuMd = 0;
-            let cuRecall = 0;
-            for (let i = 0; i < cuEls.length; i += 1) {
-                const c = typeof cuEls[i].className === "string" ? cuEls[i].className : "";
-                if (c.includes("cu-avatar-pendant")) cuPendants += 1;
-                else if (c.includes("cu-md-host")) cuMd += 1;
-                else if (c.includes("cu-recalled")) cuRecall += 1;
-            }
-            const cuParts = [];
-            if (cuPendants > 0) cuParts.push(cuPendants + " 挂件");
-            if (cuMd > 0) cuParts.push(cuMd + " MD");
-            if (cuRecall > 0) cuParts.push(cuRecall + " 防撤回");
-            const bIdx = ensureBucket("tp:CloverUtils", "CloverUtils", "third-party", "active", false, false, cuParts.join(" · "), "CloverUtils");
-            for (let i = 0; i < cuEls.length; i += 1) claimRoot(cuEls[i], bIdx);
-        }
-
-        // (c) Explicitly tagged third-party plugin elements (skip Settings plugin list cards!)
-        const isSettingRoute = typeof location !== "undefined" && String(location.hash || "").toLowerCase().startsWith("#/setting");
-        const taggedPluginEls = isSettingRoute ? [] : document.querySelectorAll("[data-clover-plugin], [data-plugin-id], [data-plugin-name]");
-        for (let i = 0; i < taggedPluginEls.length; i += 1) {
-            const el = taggedPluginEls[i];
-            if (rootMap.has(el)) continue;
-            const rawName = (el.getAttribute("data-plugin-name") || el.getAttribute("data-clover-plugin") || el.getAttribute("data-plugin-id") || "").trim();
-            if (!rawName || /clovertaskmanager/i.test(rawName)) continue;
-            const label = matchKnownPluginName(rawName) || rawName.slice(0, 28);
-            const bIdx = ensureBucket("tp:" + label.toLowerCase(), label, "third-party", "active", false, false, "第三方插件", label);
-            claimRoot(el, bIdx);
-        }
-
-        // (d) Generic non-QQ top-level overlays / dialogs / Shadow DOM hosts mounted on document.body
-        const qqBuiltinBodyTags = { SCRIPT: 1, STYLE: 1, LINK: 1, NOSCRIPT: 1, META: 1, TITLE: 1 };
-        const qqBuiltinBodyIds = { "app": 1, "drag-area": 1, "loading": 1, "root": 1 };
-        const bodyChildren = document.body ? document.body.children : [];
-        for (let i = 0; i < bodyChildren.length; i += 1) {
-            const el = bodyChildren[i];
-            if (!el || rootMap.has(el) || qqBuiltinBodyTags[el.tagName]) continue;
-            if (el.id && (qqBuiltinBodyIds[el.id] || el.id.startsWith("el-popper-container"))) continue;
-            const cls = typeof el.className === "string" ? el.className : "";
-            if (
-                cls.includes("font-preload")
-                || cls.includes("q-theme-tokens-")
-                || cls.includes("q-toast")
-                || cls.includes("q-popover")
-                || cls.includes("q-dialog")
-                || cls.includes("q-context-menu")
-                || cls.includes("q-tooltip")
-                || cls.includes("q-dropdown")
-                || cls.includes("el-popper")
-                || cls.includes("el-overlay")
-                || cls.includes("clovernt-toast-")
-                || cls.includes("ctm-")
-                || cls.includes("sitools-")
-            ) continue;
-
-            const isDialog = el.tagName === "DIALOG";
-            if (isDialog && !el.open) continue;
-            const sr = el.shadowRoot || null;
-            const rawDom = el.getElementsByTagName("*").length + 1 + (sr ? sr.querySelectorAll("*").length : 0);
-            const hasMedia = el.querySelectorAll("img,canvas,video").length > 0 || (sr ? sr.querySelectorAll("img,canvas,video").length > 0 : false);
-            if (!isDialog && !hasMedia && rawDom < 5) continue;
-
-            const firstToken = (el.id || cls.split(/\\s+/).find(Boolean) || "").replace(/^[^a-zA-Z0-9]+/, "");
-            const prefix = firstToken.split(/[-_]/)[0] || "";
-            const matched = matchKnownPluginName(el.id) || matchKnownPluginName(cls) || matchKnownPluginName(prefix);
-            const aria = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
-            const label = matched || (aria && aria.length <= 24 ? aria : (prefix.length >= 2 && prefix.length <= 20 ? "插件浮层 · " + prefix : "其他插件浮层"));
-            const bid = "tp-overlay:" + (matched || prefix || "misc").toLowerCase();
-            const bIdx = ensureBucket(bid, label, "third-party", isDialog ? "open" : "active", false, false, sr ? "Shadow DOM 浮层" : "第三方浮层", matched || "");
-            claimRoot(el, bIdx);
-
-            // Account for open Shadow DOM media & DOM nodes
-            if (sr) {
-                const b = buckets[bIdx];
-                b.extraShadowDom += sr.querySelectorAll("*").length;
-                const sImgs = sr.querySelectorAll("img");
-                for (let j = 0; j < sImgs.length; j += 1) {
-                    const im = sImgs[j];
-                    if (im && im.complete && im.naturalWidth > 0 && im.naturalHeight > 0) {
-                        const bytes = im.naturalWidth * im.naturalHeight * 4;
-                        b.extraShadowImgs += 1;
-                        b.extraShadowMediaBytes += bytes;
-                        if (bytes > b.maxImageBytes) {
-                            b.maxImageBytes = bytes;
-                            b.maxImageSize = im.naturalWidth + "×" + im.naturalHeight;
-                        }
-                    }
-                }
-                const sCanv = sr.querySelectorAll("canvas");
-                for (let j = 0; j < sCanv.length; j += 1) {
-                    const c = sCanv[j];
-                    if (c && c.width > 0 && c.height > 0) {
-                        b.canvasCount += 1;
-                        b.extraShadowMediaBytes += c.width * c.height * 4;
-                    }
-                }
-            }
-        }
-
-        // 3. QQNT native UI regions
-        const nativeRules = [
-            { id: "chat-messages", label: "聊天消息", sel: ".chat-msg-area, .ml-container" },
-            { id: "group-panel", label: "群侧栏", sel: ".group-panel, .chat-panel-right" },
-            { id: "recent-list", label: "会话列表", sel: ".recent-contact" },
-            { id: "chat-input", label: "聊天输入", sel: ".chat-input-area" },
-            { id: "emoji-panel", label: "表情面板", sel: ".expression-panel, .sticker-panel, .face-panel" },
-            { id: "sidebar", label: "左侧导航", sel: ".sidebar" },
-            { id: "popovers", label: "浮层弹窗", sel: ".user-profile-card, .q-dialog, .q-popover, .q-context-menu" },
-            { id: "image-viewer", label: "大图查看", sel: ".main-area__image-wrap" },
-        ];
-        for (let r = 0; r < nativeRules.length; r += 1) {
-            const rule = nativeRules[r];
-            const els = document.querySelectorAll(rule.sel);
-            if (els.length === 0) continue;
-            let bIdx = -1;
-            for (let i = 0; i < els.length; i += 1) {
-                const el = els[i];
-                if (rootMap.has(el)) continue;
-                if (bIdx < 0) bIdx = ensureBucket(rule.id, rule.label, "native", "active", false, false, "");
-                claimRoot(el, bIdx);
-            }
-        }
-
-        // 4. Disjoint DOM node counts (subtract nested child roots from their nearest parent root)
-        const rawDomMap = new Map();
-        rootMap.forEach((bIdx, el) => {
-            const cnt = el.getElementsByTagName("*").length + 1;
-            rawDomMap.set(el, cnt);
-            buckets[bIdx].dom += cnt;
-        });
-        rootMap.forEach((bIdx, el) => {
-            let p = el.parentElement;
-            while (p) {
-                const pIdx = rootMap.get(p);
-                if (pIdx !== undefined) {
-                    if (pIdx !== bIdx) {
-                        buckets[pIdx].dom = Math.max(0, buckets[pIdx].dom - (rawDomMap.get(el) || 0));
-                    }
-                    break;
-                }
-                p = p.parentElement;
-            }
-        });
-
-        const findOwner = (node) => {
-            let cur = node;
-            while (cur) {
-                const idx = rootMap.get(cur);
-                if (idx !== undefined) return idx;
-                cur = cur.parentElement;
-            }
-            return -1;
-        };
-
-        // 5. Attribute images, canvases, and videos to their innermost owning module
-        let mediaBytes = 0;
-        let imageCount = 0;
-        const imgs = document.images;
-        if (imgs) {
-            for (let i = 0; i < imgs.length; i += 1) {
-                const img = imgs[i];
-                if (!img || !img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) continue;
-                const bytes = img.naturalWidth * img.naturalHeight * 4;
-                imageCount += 1;
-                mediaBytes += bytes;
-                let bIdx = findOwner(img);
-                // Asset URL attribution fallback for third-party plugins injecting images from CloverNT/plugins/<Name>/
-                if (bIdx < 0 || buckets[bIdx].kind === "native") {
-                    const src = img.currentSrc || img.src || "";
-                    const pm = src.match(/clovernt[\\\\/]plugins[\\\\/]([^\\\\/?#]+)/i);
-                    if (pm && pm[1] && !/clovertaskmanager/i.test(pm[1])) {
-                        const pName = matchKnownPluginName(pm[1]) || pm[1];
-                        bIdx = ensureBucket("tp:" + pName.toLowerCase(), pName, "third-party", "active", false, false, "插件资源", pName);
-                    }
-                }
-                if (bIdx >= 0) {
-                    const b = buckets[bIdx];
-                    b.imageCount += 1;
-                    b.mediaBytes += bytes;
-                    if (bytes > b.maxImageBytes) {
-                        b.maxImageBytes = bytes;
-                        b.maxImageSize = img.naturalWidth + "×" + img.naturalHeight;
-                    }
-                    if (b.id === "chat-messages") {
-                        if (img.closest(".msg-preview--video")) b.vidCoverBytes += bytes;
-                        else if (img.closest(".avatar-span")) b.avatarBytes += bytes;
-                        else if (img.closest(".face-element")) b.faceBytes += bytes;
-                        else b.picBytes += bytes;
-                    }
-                }
-            }
-        }
-
-        const canvases = document.getElementsByTagName("canvas");
-        for (let i = 0; i < canvases.length; i += 1) {
-            const c = canvases[i];
-            if (!c || c.width <= 0 || c.height <= 0) continue;
-            const bytes = c.width * c.height * 4;
-            mediaBytes += bytes;
-            const bIdx = findOwner(c);
-            if (bIdx >= 0) {
-                buckets[bIdx].canvasCount += 1;
-                buckets[bIdx].mediaBytes += bytes;
-            }
-        }
-
-        const videos = document.getElementsByTagName("video");
-        const videoCount = videos.length;
-        for (let i = 0; i < videoCount; i += 1) {
-            const bIdx = findOwner(videos[i]);
-            if (bIdx >= 0) {
-                buckets[bIdx].videoCount += 1;
-            }
-        }
-
-        // Fold in open Shadow DOM totals
-        let totalDomWithShadow = domCount;
-        for (let i = 0; i < buckets.length; i += 1) {
-            const b = buckets[i];
-            if (b.extraShadowDom > 0 || b.extraShadowMediaBytes > 0) {
-                b.dom += b.extraShadowDom;
-                b.imageCount += b.extraShadowImgs;
-                b.mediaBytes += b.extraShadowMediaBytes;
-                totalDomWithShadow += b.extraShadowDom;
-                imageCount += b.extraShadowImgs;
-                mediaBytes += b.extraShadowMediaBytes;
-            }
-        }
-
-        // Format semantic chat media breakdown note
-        const fmtCompact = (b) => b >= 1048576 ? (b / 1048576).toFixed(b >= 100 * 1048576 ? 0 : 1) + "M" : Math.max(1, Math.round(b / 1024)) + "K";
-        let sumDom = 0;
-        let sumMedia = 0;
-        let sumImgs = 0;
-        let sumVids = 0;
-        const kept = [];
-
-        for (let i = 0; i < buckets.length; i += 1) {
-            const b = buckets[i];
-            sumDom += b.dom;
-            sumMedia += b.mediaBytes;
-            sumImgs += b.imageCount;
-            sumVids += b.videoCount;
-
-            if (b.id === "chat-messages" && b.mediaBytes > 0) {
-                const cats = [
-                    ["图", b.picBytes],
-                    ["视频", b.vidCoverBytes],
-                    ["挂件", b.avatarBytes],
-                    ["表情", b.faceBytes],
-                ].filter(x => x[1] >= 128 * 1024).sort((a, c) => c[1] - a[1]).slice(0, 2);
-                if (cats.length > 0) {
-                    b.note = cats.map(x => x[0] + " " + fmtCompact(x[1])).join(" · ");
-                }
-            }
-
-            if (b.mediaBytes > 0 || b.videoCount > 0 || b.kind === "plugin" || b.kind === "third-party" || b.dom >= 30) {
-                kept.push({
-                    id: b.id,
-                    label: b.label,
-                    kind: b.kind,
-                    state: b.state,
-                    pluginName: b.pluginName || undefined,
-                    decodedMediaBytes: Math.round(b.mediaBytes),
-                    domNodeCount: b.dom,
-                    imageCount: b.imageCount,
-                    videoCount: b.videoCount,
-                    canvasCount: b.canvasCount,
-                    maxImageBytes: b.maxImageBytes > 0 ? Math.round(b.maxImageBytes) : undefined,
-                    maxImageSize: b.maxImageSize || undefined,
-                    note: b.note || undefined,
-                    canFocus: b.canFocus || undefined,
-                    canClose: b.canClose || undefined,
-                });
-            }
-        }
-
-        const remDom = Math.max(0, totalDomWithShadow - sumDom);
-        const remMedia = Math.max(0, mediaBytes - sumMedia);
-        const remImgs = Math.max(0, imageCount - sumImgs);
-        const remVids = Math.max(0, videoCount - sumVids);
-        if (kept.length >= 1 && (remMedia >= 128 * 1024 || remDom >= 120)) {
-            kept.push({
-                id: "other",
-                label: "其他元素",
-                kind: "other",
-                state: "active",
-                decodedMediaBytes: Math.round(remMedia),
-                domNodeCount: remDom,
-                imageCount: remImgs,
-                videoCount: remVids,
-                canvasCount: 0,
-            });
-        }
-
-        kept.sort((a, b) => {
-            if (b.decodedMediaBytes !== a.decodedMediaBytes) return b.decodedMediaBytes - a.decodedMediaBytes;
-            const aPlug = (a.kind === "plugin" || a.kind === "third-party") ? 1 : 0;
-            const bPlug = (b.kind === "plugin" || b.kind === "third-party") ? 1 : 0;
-            if (bPlug !== aPlug) return bPlug - aPlug;
-            return b.domNodeCount - a.domNodeCount;
-        });
-
-        const hasPlugin = kept.some(m => m.kind === "plugin" || m.kind === "third-party");
-        const modules = (kept.length >= 2 || hasPlugin) ? kept.slice(0, 16) : [];
-
-        // 6. Collect CloverNT injected <style data-clovernt-style="..."> stats per plugin
-        const styleMap = Object.create(null);
-        const styleEls = document.querySelectorAll("style[data-clovernt-style]");
-        for (let i = 0; i < styleEls.length; i += 1) {
-            const st = styleEls[i];
-            const sid = (st.getAttribute("data-clovernt-style") || "").trim();
-            if (!sid || sid === "ui-styles") continue;
-            let pKey = "";
-            if (/clovernt-task-manager|^ctm-/i.test(sid)) {
-                pKey = "CloverTaskManager";
-            } else if (/sitools/i.test(sid)) {
-                pKey = "CloverNTSiTools";
-            } else {
-                const matched = matchKnownPluginName(sid);
-                if (matched) {
-                    pKey = matched;
-                } else {
-                    const seg = sid.replace(/^clovernt-/i, "").split("-")[0] || sid;
-                    pKey = seg.slice(0, 32);
-                }
-            }
-            if (!pKey) continue;
-            if (!styleMap[pKey]) styleMap[pKey] = { pluginKey: pKey, count: 0, bytes: 0 };
-            styleMap[pKey].count += 1;
-            styleMap[pKey].bytes += (st.textContent ? st.textContent.length : 0);
-        }
-        const pluginStyles = Object.values(styleMap);
-
-        const preloadApi = typeof window !== "undefined"
-            ? (window.__ctmRendererMem || window.__sitoolsRendererMem || null)
-            : null;
-        const preloadMem = (preloadApi && typeof preloadApi.getMemoryBreakdown === "function")
-            ? preloadApi.getMemoryBreakdown()
-            : null;
-
-        return {
-            used: mem && typeof mem.usedJSHeapSize === "number" ? mem.usedJSHeapSize : 0,
-            total: mem && typeof mem.totalJSHeapSize === "number" ? mem.totalJSHeapSize : 0,
-            dom: totalDomWithShadow,
-            mediaBytes,
-            imageCount,
-            videoCount,
-            modules,
-            pluginStyles,
-            preloadMem,
-        };
-    } catch {
-        return null;
-    }
-}`;
 
 const SETTING_SECTION_LABELS: Record<string, string> = {
     common: "通用",
@@ -653,6 +125,7 @@ interface DeepProbeResult {
     modules: TaskManagerWindowModule[];
     pluginStyles: TaskManagerPluginStyleStat[];
     preloadMem: TaskManagerRendererMemoryBreakdown | null;
+    preloadCapturedAt: number;
 }
 
 function sanitizeCacheBucket(raw: unknown): TaskManagerCacheBucket | undefined {
@@ -1052,10 +525,36 @@ function classifyProcessCategory(type: string): TaskManagerProcessCategory {
     return "utility";
 }
 
+function toDeepProbeResult(
+    raw: unknown,
+    includeModules: boolean,
+): DeepProbeResult | null {
+    if (!isRecord(raw)) {
+        return null;
+    }
+    const rawPreload = isRecord(raw.preloadMem) ? raw.preloadMem : null;
+    const preloadCapturedAt = rawPreload && typeof rawPreload.capturedAt === "number" && Number.isFinite(rawPreload.capturedAt)
+        ? rawPreload.capturedAt
+        : (rawPreload ? Date.now() : 0);
+    return {
+        used: typeof raw.used === "number" && Number.isFinite(raw.used) ? raw.used : 0,
+        total: typeof raw.total === "number" && Number.isFinite(raw.total) ? raw.total : 0,
+        dom: typeof raw.dom === "number" && Number.isFinite(raw.dom) ? Math.trunc(raw.dom) : 0,
+        mediaBytes: typeof raw.mediaBytes === "number" && Number.isFinite(raw.mediaBytes) ? Math.max(0, Math.round(raw.mediaBytes)) : 0,
+        imageCount: typeof raw.imageCount === "number" && Number.isFinite(raw.imageCount) ? Math.max(0, Math.trunc(raw.imageCount)) : 0,
+        videoCount: typeof raw.videoCount === "number" && Number.isFinite(raw.videoCount) ? Math.max(0, Math.trunc(raw.videoCount)) : 0,
+        modules: includeModules ? sanitizeModules(raw.modules) : [],
+        pluginStyles: includeModules ? sanitizePluginStyles(raw.pluginStyles) : [],
+        preloadMem: sanitizePreloadMem(raw.preloadMem),
+        preloadCapturedAt,
+    };
+}
+
 async function probeWebContentsHeap(
     wc: WebContents,
     includeModules: boolean,
     knownThirdPartyPlugins: readonly string[],
+    includeProcMem: boolean,
 ): Promise<DeepProbeResult | null> {
     if (wc.isDestroyed() || wc.isCrashed() || wc.isLoading()) {
         return null;
@@ -1075,27 +574,23 @@ async function probeWebContentsHeap(
             resolve(val);
         };
         const timer = setTimeout(() => done(null), DEEP_PROBE_TIMEOUT_MS);
-        const script = includeModules
-            ? `(${DEEP_PROBE_DETAILED_SCRIPT_BODY})(${JSON.stringify(knownThirdPartyPlugins)})`
-            : DEEP_PROBE_BASIC_SCRIPT;
-        void wc.executeJavaScript(script, false).then(
+        const pluginsArg = includeModules ? JSON.stringify(knownThirdPartyPlugins) : "[]";
+        // 极短指令直接调用 preload.js 中常驻编译的 probeDom，避免每 1.5s 经 IPC 传输并重新编译 26KB 源码
+        const fastCall = `typeof window!=="undefined"&&window.__ctmRendererMem&&typeof window.__ctmRendererMem.probeDom==="function"?window.__ctmRendererMem.probeDom(${includeModules ? "true" : "false"},${pluginsArg},${includeProcMem ? "true" : "false"}):"__CTM_NO_PRELOAD__"`;
+        void wc.executeJavaScript(fastCall, false).then(
             res => {
-                if (isRecord(res)) {
-                    done({
-                        used: typeof res.used === "number" && Number.isFinite(res.used) ? res.used : 0,
-                        total: typeof res.total === "number" && Number.isFinite(res.total) ? res.total : 0,
-                        dom: typeof res.dom === "number" && Number.isFinite(res.dom) ? Math.trunc(res.dom) : 0,
-                        mediaBytes: typeof res.mediaBytes === "number" && Number.isFinite(res.mediaBytes) ? Math.max(0, Math.round(res.mediaBytes)) : 0,
-                        imageCount: typeof res.imageCount === "number" && Number.isFinite(res.imageCount) ? Math.max(0, Math.trunc(res.imageCount)) : 0,
-                        videoCount: typeof res.videoCount === "number" && Number.isFinite(res.videoCount) ? Math.max(0, Math.trunc(res.videoCount)) : 0,
-                        modules: includeModules ? sanitizeModules(res.modules) : [],
-                        pluginStyles: includeModules ? sanitizePluginStyles(res.pluginStyles) : [],
-                        preloadMem: sanitizePreloadMem(res.preloadMem),
-                    });
+                if (res === "__CTM_NO_PRELOAD__") {
+                    if (settled || wc.isDestroyed() || wc.isCrashed()) {
+                        done(null);
+                        return;
+                    }
+                    void wc.executeJavaScript(DEEP_PROBE_FALLBACK_INSTALL_SCRIPT, false).then(
+                        fb => done(toDeepProbeResult(fb, false)),
+                        () => done(null),
+                    );
+                    return;
                 }
-                else {
-                    done(null);
-                }
+                done(toDeepProbeResult(res, includeModules));
             },
             () => done(null),
         );
@@ -1121,6 +616,9 @@ export class TaskManagerService {
     private readonly ctx: CloverContext;
     private inflightSnapshot: Promise<TaskManagerSnapshot> | null = null;
     private readonly probeCache = new Map<number, CachedDeepProbe>();
+    private diskPluginCacheAt = 0;
+    private diskNativeDevToolsFound = false;
+    private diskThirdPartyNames: string[] = [];
 
     constructor(ctx: CloverContext) {
         this.ctx = ctx;
@@ -1145,9 +643,52 @@ export class TaskManagerService {
     dispose(): void {
         this.probeCache.clear();
         this.inflightSnapshot = null;
+        this.diskPluginCacheAt = 0;
+        this.diskThirdPartyNames = [];
     }
 
-    isNativeDevToolsLoaded(): boolean {
+    private refreshDiskPluginCacheIfNeeded(now: number): void {
+        if (this.diskPluginCacheAt > 0 && now - this.diskPluginCacheAt < DISK_PLUGIN_SCAN_TTL_MS) {
+            return;
+        }
+        this.diskPluginCacheAt = now;
+        const selfName = (this.ctx.name || "CloverTaskManager").toLowerCase();
+        const ignore = new Set([selfName, "clovercore", "nativedevtools"]);
+        let ndtFound = false;
+        const foundNames: string[] = [];
+        try {
+            const pluginsDir = this.ctx.pluginsDir;
+            if (pluginsDir && fs.existsSync(pluginsDir)) {
+                for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
+                    if (!entry.isDirectory()) {
+                        continue;
+                    }
+                    const lower = entry.name.toLowerCase();
+                    const dirPath = path.join(pluginsDir, entry.name);
+                    if (lower === "nativedevtools") {
+                        if (
+                            fs.existsSync(path.join(dirPath, "NativeDevTools.dll"))
+                            && !fs.existsSync(path.join(dirPath, ".disabled"))
+                        ) {
+                            ndtFound = true;
+                        }
+                        continue;
+                    }
+                    if (ignore.has(lower)) {
+                        continue;
+                    }
+                    if (!fs.existsSync(path.join(dirPath, ".disabled")) && fs.existsSync(path.join(dirPath, "clover.json"))) {
+                        foundNames.push(entry.name);
+                    }
+                }
+            }
+        }
+        catch {}
+        this.diskNativeDevToolsFound = ndtFound;
+        this.diskThirdPartyNames = foundNames;
+    }
+
+    isNativeDevToolsLoaded(now = Date.now()): boolean {
         try {
             const list = this.ctx.plugins;
             if (Array.isArray(list)) {
@@ -1158,22 +699,13 @@ export class TaskManagerService {
                     return true;
                 }
             }
-            const pluginsDir = this.ctx.pluginsDir;
-            if (pluginsDir) {
-                const ndtDir = path.join(pluginsDir, "NativeDevTools");
-                if (
-                    fs.existsSync(path.join(ndtDir, "NativeDevTools.dll"))
-                    && !fs.existsSync(path.join(ndtDir, ".disabled"))
-                ) {
-                    return true;
-                }
-            }
         }
         catch {}
-        return false;
+        this.refreshDiskPluginCacheIfNeeded(now);
+        return this.diskNativeDevToolsFound;
     }
 
-    private getLoadedThirdPartyPluginNames(): string[] {
+    private getLoadedThirdPartyPluginNames(now: number): string[] {
         const names = new Set<string>();
         const selfName = (this.ctx.name || "CloverTaskManager").toLowerCase();
         const ignore = new Set([selfName, "clovercore", "nativedevtools"]);
@@ -1186,20 +718,12 @@ export class TaskManagerService {
                     }
                 }
             }
-            const pluginsDir = this.ctx.pluginsDir;
-            if (pluginsDir && fs.existsSync(pluginsDir)) {
-                for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-                    if (!entry.isDirectory() || ignore.has(entry.name.toLowerCase())) {
-                        continue;
-                    }
-                    const dirPath = path.join(pluginsDir, entry.name);
-                    if (!fs.existsSync(path.join(dirPath, ".disabled")) && fs.existsSync(path.join(dirPath, "clover.json"))) {
-                        names.add(entry.name);
-                    }
-                }
-            }
         }
         catch {}
+        this.refreshDiskPluginCacheIfNeeded(now);
+        for (const n of this.diskThirdPartyNames) {
+            names.add(n);
+        }
         return [...names];
     }
 
@@ -1390,12 +914,30 @@ export class TaskManagerService {
                     }
                 }
                 if (toProbe.length > 0) {
-                    const thirdPartyNames = this.getLoadedThirdPartyPluginNames();
+                    // 优先让主窗口/可见窗口负责采集该渲染进程 PID 的进程级 V8/Blink/Cache 明细，同 PID 其余窗口免重复采样
+                    toProbe.sort((a, b) => {
+                        const ap = a.classified.category === "main" ? 3 : a.visible ? 2 : a.classified.category !== "pool" ? 1 : 0;
+                        const bp = b.classified.category === "main" ? 3 : b.visible ? 2 : b.classified.category !== "pool" ? 1 : 0;
+                        return bp - ap;
+                    });
+                    const sampledProcMemPids = new Set<number>();
+                    const thirdPartyNames = this.getLoadedThirdPartyPluginNames(now);
                     const probeResults = await Promise.allSettled(
-                        toProbe.map(async meta => ({
-                            id: meta.wc.id,
-                            res: await probeWebContentsHeap(meta.wc, meta.classified.category !== "pool", thirdPartyNames),
-                        })),
+                        toProbe.map(async meta => {
+                            const includeProcMem = meta.pid <= 0 || !sampledProcMemPids.has(meta.pid);
+                            if (meta.pid > 0) {
+                                sampledProcMemPids.add(meta.pid);
+                            }
+                            return {
+                                id: meta.wc.id,
+                                res: await probeWebContentsHeap(
+                                    meta.wc,
+                                    meta.classified.category !== "pool",
+                                    thirdPartyNames,
+                                    includeProcMem,
+                                ),
+                            };
+                        }),
                     );
                     for (const item of probeResults) {
                         if (item.status === "fulfilled" && item.value.res) {
@@ -1471,14 +1013,16 @@ export class TaskManagerService {
             let totalPrivateBytesKB = 0;
             let totalCpuPercent = 0;
 
-            // 按渲染进程 PID 聚合 preload 原生内存细分与全界面位图
+            // 按渲染进程 PID 聚合 preload 原生内存细分与全界面位图（始终保留同一 PID 最新鲜的 preloadCapturedAt，不被 30s 预热池旧缓存覆盖）
             const rendererMemByPid = new Map<number, TaskManagerRendererMemoryBreakdown>();
+            const rendererMemCapturedAt = new Map<number, number>();
             for (const meta of wcMetaList) {
                 if (meta.pid <= 0) continue;
                 const deep = deepMap.get(meta.wc.id);
                 if (!deep) continue;
                 const existing = rendererMemByPid.get(meta.pid);
-                if (deep.preloadMem) {
+                const prevAt = rendererMemCapturedAt.get(meta.pid) ?? 0;
+                if (deep.preloadMem && (!existing || !existing.preloadAvailable || deep.preloadCapturedAt >= prevAt)) {
                     const prevActive = existing?.activeDomMediaBytes ?? 0;
                     rendererMemByPid.set(meta.pid, {
                         ...deep.preloadMem,
@@ -1486,6 +1030,7 @@ export class TaskManagerService {
                         v8TotalHeapBytes: deep.preloadMem.v8TotalHeapBytes || deep.total,
                         activeDomMediaBytes: prevActive + deep.mediaBytes,
                     });
+                    rendererMemCapturedAt.set(meta.pid, deep.preloadCapturedAt || now);
                 }
                 else if (existing) {
                     existing.activeDomMediaBytes += deep.mediaBytes;
@@ -1593,10 +1138,10 @@ export class TaskManagerService {
                     mainHeapTotalBytes: mainMem.heapTotal,
                     mainExternalBytes: mainMem.external,
                     mainArrayBuffersBytes: mainMem.arrayBuffers ?? 0,
-                    nativeDevToolsLoaded: this.isNativeDevToolsLoaded(),
-                    systemTotalMemBytes: os.totalmem(),
+                    nativeDevToolsLoaded: this.isNativeDevToolsLoaded(now),
+                    systemTotalMemBytes: HOST_TOTAL_MEM_BYTES,
                     systemFreeMemBytes: os.freemem(),
-                    cpuCores: Math.max(1, os.cpus().length),
+                    cpuCores: HOST_CPU_CORES,
                     uptimeSec: Math.floor(process.uptime()),
                     breakdownKB,
                     breakdownPrivateKB,
@@ -1624,10 +1169,10 @@ export class TaskManagerService {
                     mainHeapTotalBytes: 0,
                     mainExternalBytes: 0,
                     mainArrayBuffersBytes: 0,
-                    nativeDevToolsLoaded: this.isNativeDevToolsLoaded(),
-                    systemTotalMemBytes: os.totalmem(),
+                    nativeDevToolsLoaded: this.isNativeDevToolsLoaded(now),
+                    systemTotalMemBytes: HOST_TOTAL_MEM_BYTES,
                     systemFreeMemBytes: os.freemem(),
-                    cpuCores: Math.max(1, os.cpus().length),
+                    cpuCores: HOST_CPU_CORES,
                     uptimeSec: Math.floor(process.uptime()),
                     breakdownKB: { browser: 0, renderer: 0, gpu: 0, utility: 0 },
                     breakdownPrivateKB: { browser: 0, renderer: 0, gpu: 0, utility: 0 },

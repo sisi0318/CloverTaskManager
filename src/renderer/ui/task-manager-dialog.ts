@@ -2277,10 +2277,25 @@ export class TaskManagerDialog {
     private paused = false;
     private intervalMs: number;
     private timerId: number | null = null;
+    private visibilityBound = false;
     private inflight = false;
     private lastSnapshot: TaskManagerSnapshot | null = null;
     private history: HistorySample[] = [];
     private disposed = false;
+
+    private readonly onVisibilityChange = (): void => {
+        if (this.disposed || !this.isOpen()) {
+            return;
+        }
+        if (document.hidden) {
+            this.stopTimer();
+        }
+        else if (!this.paused) {
+            const minimized = Boolean(this.dock?.isMinimized());
+            void this.refreshNow(!minimized && this.deepProbe);
+            this.restartTimer();
+        }
+    };
 
     constructor(config: TaskManagerConfig, onOpenChange?: (open: boolean) => void) {
         this.config = { ...config };
@@ -2344,6 +2359,7 @@ export class TaskManagerDialog {
             this.dialogEl.show();
             this.dock?.open();
             this.onOpenChange?.(true);
+            this.bindVisibilityListener();
             this.ensurePluginsSubscription();
             void this.refreshPlugins();
             void this.refreshNow(this.deepProbe);
@@ -2358,27 +2374,24 @@ export class TaskManagerDialog {
 
     close(): void {
         this.stopTimer();
+        this.unbindVisibilityListener();
         if (this.dialogEl?.open) {
             this.dialogEl.close();
         }
         this.dock?.notifyClosed();
+        this.clearRowPools();
         this.onOpenChange?.(false);
     }
 
     dispose(): void {
         this.disposed = true;
         this.stopTimer();
+        this.unbindVisibilityListener();
         this.pluginsUnsub?.();
         this.pluginsUnsub = null;
         this.dock?.destroy();
         this.dock = null;
-        this.procRowPool.clear();
-        this.winRowPool.clear();
-        this.modRowPool.clear();
-        this.procDetailRowPool.clear();
-        this.renMemHeaderPool.clear();
-        this.pluginRowPool.clear();
-        this.rootRowRefs = null;
+        this.clearRowPools();
         this.sharedStripEl = null;
         this.sharedStripKey = "";
         this.pluginStripEl = null;
@@ -2396,6 +2409,34 @@ export class TaskManagerDialog {
         }
         this.styleHandle?.();
         this.styleHandle = null;
+    }
+
+    private bindVisibilityListener(): void {
+        if (!this.visibilityBound) {
+            this.visibilityBound = true;
+            document.addEventListener("visibilitychange", this.onVisibilityChange);
+        }
+    }
+
+    private unbindVisibilityListener(): void {
+        if (this.visibilityBound) {
+            this.visibilityBound = false;
+            document.removeEventListener("visibilitychange", this.onVisibilityChange);
+        }
+    }
+
+    /** 关闭弹窗后释放行池与性能图表中的数百个 DOM 节点，避免关闭状态长期驻留无用节点 */
+    private clearRowPools(): void {
+        this.tableBodyEl?.replaceChildren();
+        this.perfWrapEl?.replaceChildren();
+        this.perfRefs = null;
+        this.procRowPool.clear();
+        this.winRowPool.clear();
+        this.modRowPool.clear();
+        this.procDetailRowPool.clear();
+        this.renMemHeaderPool.clear();
+        this.pluginRowPool.clear();
+        this.rootRowRefs = null;
     }
 
     private ensurePluginsSubscription(): void {
@@ -2484,11 +2525,15 @@ export class TaskManagerDialog {
 
     private restartTimer(): void {
         this.stopTimer();
-        if (this.paused || this.intervalMs <= 0 || !this.isOpen() || this.disposed) {
+        if (this.paused || this.intervalMs <= 0 || !this.isOpen() || this.disposed || document.hidden) {
             return;
         }
         this.timerId = window.setInterval(() => {
             if (!this.isOpen() || this.disposed) {
+                this.stopTimer();
+                return;
+            }
+            if (document.hidden) {
                 this.stopTimer();
                 return;
             }
@@ -2514,10 +2559,11 @@ export class TaskManagerDialog {
                 return;
             }
             this.lastSnapshot = snap;
+            const winStats = snap.ok ? computeAggregateWindowStats(snap.windows) : undefined;
             if (snap.ok) {
-                this.recordHistory(snap);
+                this.recordHistory(snap, winStats);
             }
-            this.renderSnapshot(snap);
+            this.renderSnapshot(snap, winStats);
         }
         catch (err) {
             if (this.pageSubEl) {
@@ -2529,12 +2575,15 @@ export class TaskManagerDialog {
         }
     }
 
-    private recordHistory(snap: TaskManagerSnapshot): void {
+    private recordHistory(
+        snap: TaskManagerSnapshot,
+        precomputedWinStats?: ReturnType<typeof computeAggregateWindowStats>,
+    ): void {
         const { summary, windows } = snap;
         const primaryMemKB = summary.totalPrivateBytesKB > 0
             ? summary.totalPrivateBytesKB
             : summary.totalWorkingSetKB;
-        const winStats = computeAggregateWindowStats(windows);
+        const winStats = precomputedWinStats ?? computeAggregateWindowStats(windows);
         const heapMainMB = summary.mainHeapUsedBytes / (1024 * 1024);
         const prevRendererHeap = this.history.length > 0
             ? this.history[this.history.length - 1].heapRendererMB
@@ -2680,10 +2729,15 @@ export class TaskManagerDialog {
                 if (this.activeTab === tab) {
                     return;
                 }
+                const wasPerf = this.activeTab === "performance";
                 this.activeTab = tab;
                 this.syncViewState();
                 if (this.lastSnapshot) {
-                    this.renderWorkspace(this.lastSnapshot);
+                    const winStats = computeAggregateWindowStats(this.lastSnapshot.windows);
+                    if (wasPerf && tab !== "performance") {
+                        this.renderSparkStrip(this.lastSnapshot, winStats);
+                    }
+                    this.renderWorkspace(this.lastSnapshot, winStats);
                 }
             });
             this.railNavBtns.set(tab, btn);
@@ -3027,8 +3081,11 @@ export class TaskManagerDialog {
             onMinimizedChange: minimized => {
                 if (!minimized && !this.disposed && this.isOpen()) {
                     if (this.lastSnapshot) {
-                        this.renderSparkStrip(this.lastSnapshot);
-                        this.renderWorkspace(this.lastSnapshot);
+                        const winStats = computeAggregateWindowStats(this.lastSnapshot.windows);
+                        if (this.activeTab !== "performance") {
+                            this.renderSparkStrip(this.lastSnapshot, winStats);
+                        }
+                        this.renderWorkspace(this.lastSnapshot, winStats);
                     }
                     if (!this.paused) {
                         void this.refreshNow(this.deepProbe);
@@ -3134,7 +3191,10 @@ export class TaskManagerDialog {
         }
     }
 
-    private renderSnapshot(snap: TaskManagerSnapshot): void {
+    private renderSnapshot(
+        snap: TaskManagerSnapshot,
+        precomputedWinStats?: ReturnType<typeof computeAggregateWindowStats>,
+    ): void {
         if (!snap.ok) {
             if (this.pageSubEl) {
                 this.pageSubEl.textContent = snap.error || "采样异常";
@@ -3170,19 +3230,25 @@ export class TaskManagerDialog {
         this.syncPoolButton();
 
         if (!this.dock?.isMinimized()) {
-            this.renderSparkStrip(snap);
-            this.renderWorkspace(snap);
+            const winStats = precomputedWinStats ?? computeAggregateWindowStats(snap.windows);
+            if (this.activeTab !== "performance") {
+                this.renderSparkStrip(snap, winStats);
+            }
+            this.renderWorkspace(snap, winStats);
         }
     }
 
-    private renderSparkStrip(snap: TaskManagerSnapshot): void {
+    private renderSparkStrip(
+        snap: TaskManagerSnapshot,
+        precomputedWinStats?: ReturnType<typeof computeAggregateWindowStats>,
+    ): void {
         const { summary, windows } = snap;
         const hasPrivate = summary.totalPrivateBytesKB > 0;
         const primaryTotalKB = hasPrivate ? summary.totalPrivateBytesKB : summary.totalWorkingSetKB;
         const primaryTotalMB = primaryTotalKB / 1024;
         const sysTotalBytes = Math.max(1, summary.systemTotalMemBytes);
         const sysPct = ((primaryTotalKB * 1024) / sysTotalBytes) * 100;
-        const winStats = computeAggregateWindowStats(windows);
+        const winStats = precomputedWinStats ?? computeAggregateWindowStats(windows);
         const totalHeapBytes = summary.mainHeapUsedBytes + winStats.rendererHeapUsedBytes;
 
         // Active highlight sync with sort
@@ -3309,16 +3375,25 @@ export class TaskManagerDialog {
         };
     }
 
-    private renderWorkspace(snap: TaskManagerSnapshot): void {
+    private renderWorkspace(
+        snap: TaskManagerSnapshot,
+        precomputedWinStats?: ReturnType<typeof computeAggregateWindowStats>,
+    ): void {
         if (this.activeTab === "performance") {
             this.renderPerformanceView(snap);
             return;
         }
-        this.renderTableHeader(snap);
-        this.renderTableBody(snap);
+        const winStats = precomputedWinStats ?? computeAggregateWindowStats(snap.windows);
+        const pluginEntries = this.activeTab === "plugins" ? this.buildPluginAggEntries(snap) : undefined;
+        this.renderTableHeader(snap, winStats, pluginEntries);
+        this.renderTableBody(snap, pluginEntries);
     }
 
-    private renderTableHeader(snap: TaskManagerSnapshot): void {
+    private renderTableHeader(
+        snap: TaskManagerSnapshot,
+        precomputedWinStats?: ReturnType<typeof computeAggregateWindowStats>,
+        precomputedPluginEntries?: PluginAggEntry[],
+    ): void {
         const refs = this.gridHeadRefs;
         if (!refs) {
             return;
@@ -3327,7 +3402,7 @@ export class TaskManagerDialog {
         const primaryTotalKB = summary.totalPrivateBytesKB > 0
             ? summary.totalPrivateBytesKB
             : summary.totalWorkingSetKB;
-        const winStats = computeAggregateWindowStats(windows);
+        const winStats = precomputedWinStats ?? computeAggregateWindowStats(windows);
 
         const caret = (field: SortField): string => {
             if (this.sortField !== field) {
@@ -3337,7 +3412,7 @@ export class TaskManagerDialog {
         };
 
         if (this.activeTab === "plugins") {
-            const agg = this.buildPluginAggEntries(snap);
+            const agg = precomputedPluginEntries ?? this.buildPluginAggEntries(snap);
             const runningCnt = agg.filter(e => e.plugin.loaded && !e.plugin.disabled).length;
             const totalPluginBytes = agg.reduce((s, e) => s + e.primaryBytes, 0);
             const totalPluginDom = agg.reduce((s, e) => s + e.domNodeCount, 0);
@@ -3423,7 +3498,10 @@ export class TaskManagerDialog {
         }
     }
 
-    private renderTableBody(snap: TaskManagerSnapshot): void {
+    private renderTableBody(
+        snap: TaskManagerSnapshot,
+        precomputedPluginEntries?: PluginAggEntry[],
+    ): void {
         if (!this.tableBodyEl) {
             return;
         }
@@ -3435,7 +3513,7 @@ export class TaskManagerDialog {
             this.collectProcessTreeRows(desired, snap);
         }
         else if (this.activeTab === "plugins") {
-            this.collectPluginRows(desired, snap);
+            this.collectPluginRows(desired, snap, precomputedPluginEntries);
         }
         else {
             this.collectFlatWindowRows(desired, snap);
@@ -3459,12 +3537,33 @@ export class TaskManagerDialog {
 
         this.reconcileBodyChildren(desired);
 
-        // Prune vanished PIDs / WebContents from row pools so detached rows never accumulate
+        // Prune vanished PIDs / WebContents from row pools & state sets so detached rows never accumulate
         for (const pid of this.procRowPool.keys()) {
             if (!alivePids.has(pid)) {
                 this.procRowPool.delete(pid);
                 this.renMemHeaderPool.delete(pid);
             }
+        }
+        for (const key of this.procDetailRowPool.keys()) {
+            if (key.startsWith("ren:")) {
+                const secondColon = key.indexOf(":", 4);
+                const pid = Number(secondColon > 4 ? key.slice(4, secondColon) : "");
+                if (!Number.isFinite(pid) || !alivePids.has(pid)) {
+                    this.procDetailRowPool.delete(key);
+                }
+            }
+        }
+        for (const pid of this.collapsedPids) {
+            if (!alivePids.has(pid)) this.collapsedPids.delete(pid);
+        }
+        for (const pid of this.collapsedRendererMemPids) {
+            if (!alivePids.has(pid)) this.collapsedRendererMemPids.delete(pid);
+        }
+        for (const wcId of this.collapsedWindowIds) {
+            if (!aliveWcIds.has(wcId)) this.collapsedWindowIds.delete(wcId);
+        }
+        for (const wcId of this.expandedWindowIds) {
+            if (!aliveWcIds.has(wcId)) this.expandedWindowIds.delete(wcId);
         }
         for (const [key, ref] of this.winRowPool) {
             if (!aliveWcIds.has(ref.wcId)) {
@@ -3842,8 +3941,12 @@ export class TaskManagerDialog {
         return refs;
     }
 
-    private collectPluginRows(out: HTMLElement[], snap: TaskManagerSnapshot): void {
-        const allEntries = this.buildPluginAggEntries(snap);
+    private collectPluginRows(
+        out: HTMLElement[],
+        snap: TaskManagerSnapshot,
+        precomputedEntries?: PluginAggEntry[],
+    ): void {
+        const allEntries = precomputedEntries ?? this.buildPluginAggEntries(snap);
         if (allEntries.length === 0) {
             return;
         }

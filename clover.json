@@ -1,0 +1,11 @@
+{
+  "name": "CloverTaskManager",
+  "type": "js",
+  "version": "0.1.0",
+  "author": "sisi0318",
+  "description": "基于 CloverNT 的 QQNT 任务管理器与资源监控插件（进程/界面/模块/插件内存拆解、V8/Blink 精确分析、NativeDevTools 联动、一键清缓存）",
+  "format": "esm",
+  "entry": "main.js",
+  "preloadEntry": "preload.js",
+  "rendererEntry": "renderer.js"
+}

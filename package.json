@@ -1,0 +1,26 @@
+{
+  "name": "clover-task-manager",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "description": "基于 CloverNT 的 QQNT 任务管理器与资源监控插件",
+  "author": "sisi0318",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sisi0318/CloverTaskManager.git"
+  },
+  "homepage": "https://github.com/sisi0318/CloverTaskManager#readme",
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@clovernt/sdk": "github:CloverNT/clovernt-sdk#dev",
+    "@types/node": "^22.20.7",
+    "electron": "^37.10.3",
+    "tsup": "^8.5.0",
+    "typescript": "^5.9.3"
+  }
+}

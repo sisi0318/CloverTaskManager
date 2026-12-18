@@ -1,0 +1,55 @@
+name: Build Plugin
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Verify renderer bundle isolation
+        run: |
+          if grep -Eq 'from "node:|from "electron"|import\("node:|import\("electron"' dist/CloverTaskManager/renderer.js; then
+            echo "Error: renderer.js leaked Node/Electron imports"
+            exit 1
+          fi
+
+      - name: Package zip
+        run: |
+          mkdir -p release
+          cd dist
+          zip -r ../release/CloverTaskManager.zip CloverTaskManager
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloverTaskManager
+          path: release/CloverTaskManager.zip
